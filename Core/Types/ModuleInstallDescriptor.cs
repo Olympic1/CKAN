@@ -451,17 +451,16 @@ namespace CKAN
 
             if (!string.IsNullOrEmpty(leadingPathToRemove))
             {
-                Regex leadingRE = new Regex(
-                    "^" + Regex.Escape(leadingPathToRemove) + "/",
-                    RegexOptions.Compiled);
-                if (!leadingRE.IsMatch(outputName))
+                // This runs once per file in the ZIP, so avoid constructing a Regex here
+                var leadingPrefix = leadingPathToRemove + "/";
+                if (!outputName.StartsWith(leadingPrefix, StringComparison.Ordinal))
                 {
                     throw new BadMetadataKraken(null, string.Format(
                         Properties.Resources.ModuleInstallDescriptorNotMatchingLeadingPath,
                         outputName, leadingPathToRemove));
                 }
                 // Strip off leading path name
-                outputName = leadingRE.Replace(outputName, "");
+                outputName = outputName[leadingPrefix.Length..];
             }
 
             // Now outputName looks like PATH/what/ever/file.ext, where
