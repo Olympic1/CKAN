@@ -253,14 +253,24 @@ namespace CKAN
 
         private void ToStream(Stream netStream, Stream outStream, CancellationToken token)
         {
+            long totalBytes = 0;
             netStream.CopyTo(outStream, new ProgressImmediate<long>(bytesDownloaded =>
                 {
+                    totalBytes = bytesDownloaded;
                     DownloadProgress?.Invoke((int)(100 * bytesDownloaded / contentLength),
                                              bytesDownloaded, contentLength);
                 }),
                 TimeSpan.FromSeconds(5),
                 hasher,
                 token);
+            // If the connection is lost, .NET Framework acts like it's the normal end of the file.
+            // contentLength is negative if the server didn't tell us the size.
+            if (contentLength > 0 && totalBytes < contentLength)
+            {
+                throw new WebException(string.Format(Properties.Resources.ResumingWebClientIncomplete,
+                                                     totalBytes, contentLength),
+                                       WebExceptionStatus.ConnectionClosed);
+            }
         }
 
         /// <summary>

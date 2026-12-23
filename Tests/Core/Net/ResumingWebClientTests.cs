@@ -139,6 +139,26 @@ namespace Tests.Core.Net
             }
         }
 
+        [Test]
+        public void DownloadFileAsyncWithResume_ConnectionLost_FailsAndKeepsPartialFile()
+        {
+            // Arrange
+            using (var tempDir = new TemporaryDirectory())
+            using (var server  = new RawHttpServer(12, stream =>
+                                                           stream.Write(new byte[] { 1, 2, 3, 4, 5, 6 }, 0, 6)))
+            {
+                var path = Path.Combine(tempDir, "target.zip");
+
+                // Act
+                var args = Download(new ResumingWebClient(), server.Url, path, 12, null);
+
+                // Assert
+                Assert.IsNotNull(args.Error);
+                Assert.IsFalse(args.Cancelled);
+                CollectionAssert.AreEqual(Enumerable.Range(1, 6), File.ReadAllBytes(path));
+            }
+        }
+
         private static AsyncCompletedEventArgs Download(ResumingWebClient sut, Uri url, string path,
                                                         long size, HashAlgorithm? hasher)
         {
