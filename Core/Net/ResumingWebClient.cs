@@ -110,6 +110,16 @@ namespace CKAN
         protected override WebRequest GetWebRequest(Uri address)
         {
             var request = base.GetWebRequest(address);
+            // WebRequest.Timeout doesn't work for async requests on .NET Framework, so use our own timer
+            responseTimedOut = false;
+            responseTimer?.Dispose();
+            responseTimer = new Timer(_ =>
+                                      {
+                                          log.InfoFormat("No response from {0}, giving up", address);
+                                          responseTimedOut = true;
+                                          request.Abort();
+                                      },
+                                      null, ResponseTimeoutMs, Timeout.Infinite);
             if (request is HttpWebRequest webRequest && bytesToSkip > 0)
             {
                 log.DebugFormat("Skipping {0} bytes of {1}", bytesToSkip, address);
@@ -123,6 +133,7 @@ namespace CKAN
         {
             try
             {
+                responseTimer?.Dispose();
                 var response = base.GetWebResponse(request, result);
                 contentLength = response.ContentLength;
                 if (bytesToSkip > 0
@@ -133,6 +144,13 @@ namespace CKAN
                     startOver   = true;
                 }
                 return response;
+            }
+            catch (Exception exc)
+            when (responseTimedOut)
+            {
+                // Otherwise the user would be told that the request was canceled
+                throw new WebException(new TimeoutException().Message, exc,
+                                       WebExceptionStatus.Timeout, null);
             }
             catch (WebException wexc)
             when (wexc is
@@ -255,8 +273,15 @@ namespace CKAN
         /// True if we asked to resume but the server is sending the whole file
         /// </summary>
         private bool startOver     = false;
+        private Timer?        responseTimer;
+        private volatile bool responseTimedOut;
         private CancellationTokenSource? cancelTokenSrc;
         private HashAlgorithm?           hasher;
+
+        /// <summary>
+        /// How long to wait for the server to start responding
+        /// </summary>
+        internal int ResponseTimeoutMs { get; set; } = timeoutMs;
 
         private const int timeoutMs = 30 * 1000;
         private static readonly ILog log = LogManager.GetLogger(typeof(ResumingWebClient));
