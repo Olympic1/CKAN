@@ -355,6 +355,23 @@ namespace Tests.Core.Net
         }
 
         [Test]
+        public void DownloadModules_Finished_LeavesNothingInProgress()
+        {
+            // Arrange
+            var path   = TestData.DataFile("DogeCoinFlag-1.01.zip");
+            var module = ModuleWithSHA256(path, FileSHA256(path));
+            var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+            // Act
+            sut.DownloadModules(new CkanModule[] { module });
+
+            // Assert
+            FileAssert.DoesNotExist(cache!.GetInProgressFileName(module)!);
+            FileAssert.Exists(path);
+            FileAssert.AreEqual(path, cache!.GetCachedFilename(module)!);
+        }
+
+        [Test]
         public void DownloadModules_FirstURLFailsPartway_ResumesFromFallback()
         {
             // Arrange
