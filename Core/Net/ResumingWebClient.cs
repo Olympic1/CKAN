@@ -38,6 +38,9 @@ namespace CKAN
         {
             this.hasher = hasher;
             contentLength = 0;
+            // A previous URL may have failed partway through with the same hasher.
+            // We're about to hash the whole file, so discard whatever that left behind.
+            hasher?.Initialize();
             Task.Run(() =>
             {
                 var fi = new FileInfo(path);
@@ -60,6 +63,7 @@ namespace CKAN
                     // Reset in case we try multiple with same webclient
                     bytesToSkip = 0;
                 }
+                startOver = false;
                 OpenReadAsync(url, path);
             });
         }
@@ -121,6 +125,13 @@ namespace CKAN
             {
                 var response = base.GetWebResponse(request, result);
                 contentLength = response.ContentLength;
+                if (bytesToSkip > 0
+                    && response is not HttpWebResponse { StatusCode: HttpStatusCode.PartialContent })
+                {
+                    log.InfoFormat("Can't resume {0}, starting over", request.RequestUri);
+                    bytesToSkip = 0;
+                    startOver   = true;
+                }
                 return response;
             }
             catch (WebException wexc)
@@ -209,7 +220,14 @@ namespace CKAN
 
         private void ToFile(Stream netStream, string path, CancellationToken token)
         {
-            using (var outStream = new FileStream(path, FileMode.Append, FileAccess.Write))
+            if (startOver)
+            {
+                // The server is sending the whole file, so don't append it to what we already have
+                hasher?.Initialize();
+            }
+            using (var outStream = new FileStream(path,
+                                                  startOver ? FileMode.Create : FileMode.Append,
+                                                  FileAccess.Write))
             {
                 ToStream(netStream, outStream, token);
             }
@@ -233,6 +251,10 @@ namespace CKAN
         /// </summary>
         private long bytesToSkip   = 0;
         private long contentLength = 0;
+        /// <summary>
+        /// True if we asked to resume but the server is sending the whole file
+        /// </summary>
+        private bool startOver     = false;
         private CancellationTokenSource? cancelTokenSrc;
         private HashAlgorithm?           hasher;
 
