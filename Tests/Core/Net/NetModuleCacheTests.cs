@@ -176,6 +176,29 @@ namespace Tests.Core
             }
         }
 
+        [Test]
+        public void Store_MoveWithProgress_Works()
+        {
+            using (var dir   = new TemporaryDirectory())
+            using (var cache = new NetModuleCache(dir))
+            using (var tmp   = new TemporaryDirectory())
+            {
+                // Arrange
+                var module = TestData.DogeCoinFlag_101_module();
+                var path   = Path.Combine(tmp, "Import.zip");
+                File.Copy(TestData.DogeCoinFlagZip(), path);
+                var reports = new List<long>();
+
+                // Act
+                cache.Store(module, path, new ProgressImmediate<long>(reports.Add), move: true);
+
+                // Assert
+                Assert.IsTrue(cache.IsCached(module));
+                FileAssert.DoesNotExist(path);
+                Assert.AreEqual(53647, reports.Last());
+            }
+        }
+
         private static CkanModule ModuleWithSHA256(string? sha256)
             => CkanModule.FromJson(
                 $@"{{

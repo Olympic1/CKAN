@@ -205,6 +205,8 @@ namespace CKAN
 
                 cancelToken?.ThrowIfCancellationRequested();
             }
+            // Get this now because the file might be about to move
+            var length = new FileInfo(path).Length;
             // If no exceptions, then everything is fine
             var success = //module.download is [Uri url, ..]
                           module.download != null
@@ -215,7 +217,7 @@ namespace CKAN
                                           move)
                             : "";
             // Make sure completion is signalled so progress bars go away
-            progress?.Report(new FileInfo(path).Length);
+            progress?.Report(length);
             ModStored?.Invoke(module);
             return success;
         }

@@ -216,8 +216,10 @@ namespace CKAN
                                                                                                fileSize - bytes,
                                                                                                fileSize)),
                                     module.StandardName(),
-                                    false,
-                                    cancelToken);
+                                    // In progress downloads are in a subfolder of the cache, so moving is
+                                    // just a rename, whereas copying needs twice the space
+                                    move: true,
+                                    cancelToken: cancelToken);
                         File.Delete(filename);
                         foreach (var m in completedMods)
                         {
