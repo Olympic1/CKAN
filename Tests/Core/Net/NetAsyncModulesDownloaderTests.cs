@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 
 using NUnit.Framework;
 
@@ -306,6 +307,65 @@ namespace Tests.Core.Net
                 });
                 CollectionAssert.AreEquivalent(badURLs,
                                                exc!.Exceptions.SelectMany(kvp => kvp.Key.download!));
+            }
+        }
+
+        [TestCase("DogeCoinFlag-1.01.zip",      true),
+         // Indexed correctly, but we can't read this format
+         TestCase("DogeCoinFlag-1.01-LZMA.zip", false)]
+        public void DownloadModules_MatchingSHA256_StoresOnlyIfReadable(string filename, bool readable)
+        {
+            // Arrange
+            var path   = TestData.DataFile(filename);
+            var module = ModuleWithSHA256(path, FileSHA256(path));
+            var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+            // Act / Assert
+            if (readable)
+            {
+                sut.DownloadModules(new CkanModule[] { module });
+                FileAssert.AreEqual(path, cache!.GetCachedFilename(module)!);
+            }
+            else
+            {
+                Assert.Throws<ModuleDownloadErrorsKraken>(() =>
+                    sut.DownloadModules(new CkanModule[] { module }));
+            }
+            Assert.AreEqual(readable, cache!.IsCached(module));
+        }
+
+        [Test]
+        public void DownloadModules_MismatchedSHA256_Throws()
+        {
+            // Arrange
+            // This file is a valid ZIP, so only the hash can cause it to be rejected
+            var path   = TestData.DataFile("DogeCoinFlag-1.01.zip");
+            var module = ModuleWithSHA256(path, new string('0', 64));
+            var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+            // Act / Assert
+            var exc = Assert.Throws<ModuleDownloadErrorsKraken>(() =>
+                sut.DownloadModules(new CkanModule[] { module }));
+            Assert.IsInstanceOf<InvalidModuleFileKraken>(exc!.Exceptions.Single().Value);
+            Assert.IsFalse(cache!.IsCached(module));
+        }
+
+        private static CkanModule ModuleWithSHA256(string path, string sha256)
+            => CkanModule.FromJson(
+                $@"{{
+                    ""identifier"":    ""HashedMod"",
+                    ""version"":       ""1.0"",
+                    ""download"":      ""{CKANPathUtils.NormalizePath(Path.GetFullPath(path))}"",
+                    ""download_hash"": {{ ""sha256"": ""{sha256}"" }}
+                }}");
+
+        private static string FileSHA256(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var hasher = SHA256.Create())
+            {
+                return BitConverter.ToString(hasher.ComputeHash(stream))
+                                   .Replace("-", "");
             }
         }
     }
