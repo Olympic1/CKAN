@@ -2,9 +2,13 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Security.Cryptography;
 
 using NUnit.Framework;
+using WireMock.Server;
+using WireMock.RequestBuilders;
+using WireMock.ResponseBuilders;
 
 using CKAN;
 using CKAN.IO;
@@ -348,6 +352,45 @@ namespace Tests.Core.Net
                 sut.DownloadModules(new CkanModule[] { module }));
             Assert.IsInstanceOf<InvalidModuleFileKraken>(exc!.Exceptions.Single().Value);
             Assert.IsFalse(cache!.IsCached(module));
+        }
+
+        [Test]
+        public void DownloadModules_FirstURLFailsPartway_ResumesFromFallback()
+        {
+            // Arrange
+            var path     = TestData.DataFile("DogeCoinFlag-1.01.zip");
+            var contents = File.ReadAllBytes(path);
+            var half     = contents.Length / 2;
+            using (var fallback = WireMockServer.Start())
+            using (var broken   = new RawHttpServer(contents.Length,
+                                                    // Close the connection halfway through
+                                                    stream => stream.Write(contents, 0, half)))
+            {
+                fallback.Given(Request.Create()
+                                      .WithPath("/mod.zip")
+                                      .WithHeader("Range", $"bytes={half}-")
+                                      .UsingGet())
+                        .RespondWith(Response.Create()
+                                             .WithStatusCode(HttpStatusCode.PartialContent)
+                                             .WithHeader("Content-Range", $"bytes {half}-{contents.Length - 1}/{contents.Length}")
+                                             .WithBody(contents.Skip(half).ToArray()));
+                var module = CkanModule.FromJson(
+                    $@"{{
+                        ""identifier"":    ""HashedMod"",
+                        ""version"":       ""1.0"",
+                        ""download"":      [ ""{broken.Url}mod.zip"", ""{fallback.Url}/mod.zip"" ],
+                        ""download_size"": {contents.Length},
+                        ""download_hash"": {{ ""sha256"": ""{FileSHA256(path)}"" }}
+                    }}");
+                var sut = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+                // Act
+                sut.DownloadModules(new CkanModule[] { module });
+
+                // Assert
+                FileAssert.AreEqual(path, cache!.GetCachedFilename(module)!);
+                Assert.AreEqual(1, fallback.LogEntries.Count());
+            }
         }
 
         private static CkanModule ModuleWithSHA256(string path, string sha256)

@@ -2253,7 +2253,7 @@ namespace Tests.Core.IO
                                 .WithPath("/DogeCoinFlag-1.01.zip")
                                 .UsingGet())
                   .RespondWith(Response.Create()
-                                       .WithStatusCode(HttpStatusCode.OK)
+                                       .WithStatusCode(HttpStatusCode.PartialContent)
                                        .WithBody(File.ReadAllBytes(TestData.DogeCoinFlagZip())
                                                      .Skip(20000)
                                                      .ToArray()));
