@@ -3,11 +3,13 @@ using System.Linq;
 using System.IO;
 using System.Threading;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 
 using ICSharpCode.SharpZipLib.Zip;
 
 using CKAN.IO;
 using CKAN.Configuration;
+using CKAN.Extensions;
 
 namespace CKAN
 {
@@ -173,8 +175,27 @@ namespace CKAN
 
                 cancelToken?.ThrowIfCancellationRequested();
 
-                // Check valid CRC
-                if (!ZipValid(path, out string invalidReason, progress, cancelToken))
+                // Check SHA256 of the file as it exists on disk
+                var hashed = module.download_hash?.sha256 != null;
+                if (hashed)
+                {
+                    var sha256 = HashOnDisk(path, fi.Length, progress, cancelToken);
+                    if (sha256 != module.download_hash?.sha256)
+                    {
+                        throw new InvalidModuleFileKraken(module, path, string.Format(
+                            Properties.Resources.NetModuleCacheMismatchSHA256,
+                            module, path, sha256, module.download_hash?.sha256));
+                    }
+                }
+
+                // Check that we can read the ZIP.
+                // A matching SHA256 means the contents are what was indexed, so then we
+                // can skip decompressing everything to check the CRCs, which is slow.
+                // The rest is still needed because indexed files can be unreadable (e.g. LZMA).
+                if (!ZipValid(path, out string invalidReason,
+                              hashed ? null : progress,
+                              cancelToken,
+                              testData: !hashed))
                 {
                     throw new InvalidModuleFileKraken(
                         module, path,
@@ -200,19 +221,43 @@ namespace CKAN
         }
 
         /// <summary>
+        /// Calculate the SHA256 of a file from its current contents.
+        /// Doesn't use GetFileHashSha256 because that remembers hashes by path,
+        /// and a retried download can put different contents at the same path.
+        /// </summary>
+        private static string HashOnDisk(string             path,
+                                         long               length,
+                                         IProgress<long>?   progress,
+                                         CancellationToken? cancelToken)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var hasher = SHA256.Create())
+            {
+                return BitConverter.ToString(hasher.ComputeHash(
+                                       stream,
+                                       new ProgressImmediate<int>(percent =>
+                                           progress?.Report(length * percent / 100)),
+                                       cancelToken))
+                                   .Replace("-", "");
+            }
+        }
+
+        /// <summary>
         /// Check whether a ZIP file is valid
         /// </summary>
         /// <param name="filename">Path to zip file to check</param>
         /// <param name="invalidReason">Description of problem with the file</param>
         /// <param name="progress">Callback to notify as we traverse the input, called with byte counts</param>
         /// <param name="cancelToken">Cancellation token to cancel the operation</param>
+        /// <param name="testData">True to decompress all files and check their CRCs, false to only check whether they can be opened</param>
         /// <returns>
         /// True if valid, false otherwise. See invalidReason param for explanation.
         /// </returns>
         public static bool ZipValid(string             filename,
                                     out string         invalidReason,
                                     IProgress<long>?   progress,
-                                    CancellationToken? cancelToken = default)
+                                    CancellationToken? cancelToken = default,
+                                    bool               testData    = true)
         {
             try
             {
@@ -226,7 +271,7 @@ namespace CKAN
                         long previousBytesValidated = 0;
                         long onePercent = new FileInfo(filename).Length / 100;
                         // Perform CRC and other checks
-                        if (zip.TestArchive(true, TestStrategy.FindFirstError,
+                        if (zip.TestArchive(testData, TestStrategy.FindFirstError,
                             (st, msg) =>
                             {
                                 cancelToken?.ThrowIfCancellationRequested();
@@ -257,6 +302,18 @@ namespace CKAN
                                 }
                             }))
                         {
+                            if (!testData)
+                            {
+                                // TestArchive only checks whether files can be decompressed
+                                // if it tests their data. Opening a file without reading it
+                                // throws if its compression or encryption isn't supported.
+                                foreach (var entry in zip.Cast<ZipEntry>()
+                                                         .Where(e => e.IsFile))
+                                {
+                                    cancelToken?.ThrowIfCancellationRequested();
+                                    using (zip.GetInputStream(entry)) { }
+                                }
+                            }
                             invalidReason = "";
                             return true;
                         }

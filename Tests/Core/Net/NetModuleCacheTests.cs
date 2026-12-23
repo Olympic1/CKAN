@@ -1,8 +1,12 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Collections.Generic;
 using System.Threading;
 using System.Globalization;
+using System.Security.Cryptography;
+
+using ICSharpCode.SharpZipLib.Zip;
 
 using NUnit.Framework;
 
@@ -86,6 +90,137 @@ namespace Tests.Core
                         TestData.DogeCoinFlag_101_LZMA_module,
                         TestData.DogeCoinFlagZip(), new Progress<long>(bytes => {})));
             }
+        }
+
+        [Test]
+        public void Store_HashedBadCRC_SkipsDecompression()
+        {
+            using (var dir   = new TemporaryDirectory())
+            using (var cache = new NetModuleCache(dir))
+            using (var tmp   = new TemporaryDirectory())
+            {
+                // Arrange
+                // Damage the compressed data but not the headers, so only the slow check notices
+                var path = Path.Combine(tmp, "BadCRC.zip");
+                WriteZipWithBadCRC(path);
+
+                // Act / Assert
+                // Without a SHA256, all the data must be checked
+                Assert.Throws<InvalidModuleFileKraken>(() =>
+                    cache.Store(ModuleWithSHA256(null), path, null));
+                // With a SHA256, we trust the indexed contents
+                var module = ModuleWithSHA256(FileSHA256(path));
+                cache.Store(module, path, null);
+                Assert.IsTrue(cache.IsCached(module));
+            }
+        }
+
+        [TestCase("DogeCoinFlag-1.01-LZMA.zip"),
+         TestCase("DogeCoinFlag-1.01-corrupt.zip")]
+        public void Store_HashedButUnreadable_Throws(string filename)
+        {
+            using (var dir   = new TemporaryDirectory())
+            using (var cache = new NetModuleCache(dir))
+            {
+                // Arrange
+                var path   = TestData.DataFile(filename);
+                var module = ModuleWithSHA256(FileSHA256(path));
+
+                // Act / Assert
+                Assert.Throws<InvalidModuleFileKraken>(() => cache.Store(module, path, null));
+                Assert.IsFalse(cache.IsCached(module));
+            }
+        }
+
+        [Test]
+        public void Store_HashedButEncrypted_Throws()
+        {
+            using (var dir   = new TemporaryDirectory())
+            using (var cache = new NetModuleCache(dir))
+            using (var tmp   = new TemporaryDirectory())
+            {
+                // Arrange
+                var path = Path.Combine(tmp, "Encrypted.zip");
+                WriteZip(path, "secret");
+                var module = ModuleWithSHA256(FileSHA256(path));
+
+                // Act / Assert
+                Assert.Throws<InvalidModuleFileKraken>(() => cache.Store(module, path, null));
+                Assert.IsFalse(cache.IsCached(module));
+            }
+        }
+
+        [Test]
+        public void Store_FileChangedAtSamePath_Throws()
+        {
+            using (var dir   = new TemporaryDirectory())
+            using (var cache = new NetModuleCache(dir))
+            using (var tmp   = new TemporaryDirectory())
+            {
+                // Arrange
+                var path = Path.Combine(tmp, "Download.zip");
+                File.Copy(TestData.DogeCoinFlagZip(), path);
+                var module = ModuleWithSHA256(FileSHA256(path));
+                cache.Store(module, path, null);
+                cache.Purge(module);
+
+                // Act
+                // Flip one byte of the same file, as a failing disk might
+                var bytes = File.ReadAllBytes(path);
+                bytes[bytes.Length / 2] ^= 0xff;
+                File.WriteAllBytes(path, bytes);
+
+                // Assert
+                Assert.Throws<InvalidModuleFileKraken>(() => cache.Store(module, path, null));
+                Assert.IsFalse(cache.IsCached(module));
+            }
+        }
+
+        private static CkanModule ModuleWithSHA256(string? sha256)
+            => CkanModule.FromJson(
+                $@"{{
+                    ""identifier"": ""HashedMod"",
+                    ""version"":    ""1.0"",
+                    ""download"":   ""https://github.com/HashedMod.zip""
+                    {(sha256 == null ? "" : $@", ""download_hash"": {{ ""sha256"": ""{sha256}"" }}")}
+                }}");
+
+        private static string FileSHA256(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var hasher = SHA256.Create())
+            {
+                return BitConverter.ToString(hasher.ComputeHash(stream))
+                                   .Replace("-", "");
+            }
+        }
+
+        private static void WriteZip(string path, string? password = null)
+        {
+            using (var stream = new ZipOutputStream(File.Create(path)))
+            {
+                stream.Password = password;
+                var data = Enumerable.Range(0, 10000).Select(i => (byte)(i % 251)).ToArray();
+                // Known size and CRC, so they're in the header before the data
+                var crc = new ICSharpCode.SharpZipLib.Checksum.Crc32();
+                crc.Update(data);
+                stream.PutNextEntry(new ZipEntry("GameData/HashedMod/data.bin")
+                {
+                    CompressionMethod = CompressionMethod.Stored,
+                    Size              = data.Length,
+                    Crc               = crc.Value,
+                });
+                stream.Write(data, 0, data.Length);
+                stream.CloseEntry();
+            }
+        }
+
+        private static void WriteZipWithBadCRC(string path)
+        {
+            WriteZip(path);
+            var bytes = File.ReadAllBytes(path);
+            bytes[bytes.Length / 2] ^= 0xff;
+            File.WriteAllBytes(path, bytes);
         }
 
         [Test]
