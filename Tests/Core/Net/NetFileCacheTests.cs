@@ -65,6 +65,43 @@ namespace Tests.Core
             FileAssert.AreEqual(file, cached_file);
         }
 
+        [TestCase(false),
+         TestCase(true)]
+        public void Store_FinalNameUnavailable_KeepsOriginalAndLeavesNoPartialFile(bool move)
+        {
+            // Arrange
+            using (var tmp = new TemporaryDirectory())
+            {
+                var url  = new Uri("http://example.com/");
+                var path = Path.Combine(tmp, "original.zip");
+                File.Copy(TestData.DogeCoinFlagZip(), path);
+                // A folder in the way makes the last step fail
+                Directory.CreateDirectory(Path.Combine(cache_dir!, "9C17E047-blocked.zip"));
+
+                // Act / Assert
+                Assert.Catch<Exception>(() => cache!.Store(url, path, "blocked.zip", move));
+                FileAssert.AreEqual(TestData.DogeCoinFlagZip(), path);
+                Assert.IsFalse(cache!.IsCached(url));
+                CollectionAssert.IsEmpty(Directory.GetFiles(cache_dir!));
+            }
+        }
+
+        [Test]
+        public void IsCached_LeftoverPartialFile_IgnoredAndReplaced()
+        {
+            // Arrange
+            // This is what's left if we crash while storing a file
+            var url = new Uri("http://example.com/");
+            var partial = Path.Combine(cache_dir!, "storing-9C17E047-test.zip.tmp");
+            File.WriteAllText(partial, "Half a file");
+
+            // Act / Assert
+            Assert.IsFalse(cache!.IsCached(url));
+            cache!.Store(url, TestData.DogeCoinFlagZip(), "test.zip");
+            FileAssert.AreEqual(TestData.DogeCoinFlagZip(), cache!.GetCachedFilename(url)!);
+            FileAssert.DoesNotExist(partial);
+        }
+
         [Test, TestCase("cheesy.zip",        "cheesy.zip"),
                TestCase("Foo-1-2.3",         "Foo-1-2.3"),
                TestCase("Foo-1-2-3",         "Foo-1-2-3"),

@@ -426,13 +426,33 @@ namespace CKAN
 
             log.InfoFormat("Storing {0} in {1}", path, targetPath);
 
-            if (move)
+            // If the disk fills up or we crash while writing, a partial file is left behind.
+            // Use a name that we don't recognize as a cached file until it's complete.
+            string partialPath = Path.Combine(cachePath.FullName, $"storing-{fullName}.tmp");
+            try
             {
-                txFileMgr.Move(path, targetPath);
+                if (File.Exists(partialPath))
+                {
+                    File.Delete(partialPath);
+                }
+                if (move)
+                {
+                    txFileMgr.Move(path, partialPath);
+                }
+                else
+                {
+                    txFileMgr.Copy(path, partialPath, true);
+                }
+                if (File.Exists(targetPath))
+                {
+                    txFileMgr.Delete(targetPath);
+                }
+                txFileMgr.Move(partialPath, targetPath);
             }
-            else
+            catch
             {
-                txFileMgr.Copy(path, targetPath, true);
+                CleanUpPartial(path, partialPath);
+                throw;
             }
 
             // We've changed our cache, so signal that immediately.
@@ -442,6 +462,35 @@ namespace CKAN
             }
 
             return targetPath;
+        }
+
+        /// <summary>
+        /// Clean up after failing to store a file, without losing the original
+        /// </summary>
+        /// <param name="path">Where the original file was</param>
+        /// <param name="partialPath">Where we were putting it</param>
+        private static void CleanUpPartial(string path, string partialPath)
+        {
+            try
+            {
+                if (File.Exists(partialPath))
+                {
+                    if (File.Exists(path))
+                    {
+                        File.Delete(partialPath);
+                    }
+                    else
+                    {
+                        // Already moved, so this is the only copy
+                        File.Move(partialPath, path);
+                    }
+                }
+            }
+            catch (Exception exc)
+            {
+                // The caller needs to know about the original problem, not this one
+                log.Warn($"Failed to clean up {partialPath}", exc);
+            }
         }
 
         /// <summary>
