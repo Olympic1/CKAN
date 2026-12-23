@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -81,6 +82,60 @@ namespace Tests.Core.Net
                 {
                     CollectionAssert.AreEqual(expectedHasher.ComputeHash(expected), hasher.Hash);
                 }
+            }
+        }
+
+        [Test]
+        public void DownloadFileAsyncWithResume_NoResponse_TimesOut()
+        {
+            // Arrange
+            using (var tempDir = new TemporaryDirectory())
+            using (var server  = WireMockServer.Start())
+            {
+                server.Given(Request.Create()
+                                    .WithPath("/")
+                                    .UsingGet())
+                      .RespondWith(Response.Create()
+                                           .WithStatusCode(HttpStatusCode.OK)
+                                           .WithBody("Too late")
+                                           .WithDelay(TimeSpan.FromSeconds(10)));
+                var path = Path.Combine(tempDir, "target.zip");
+                var sut  = new ResumingWebClient() { ResponseTimeoutMs = 500 };
+
+                // Act
+                var timer = Stopwatch.StartNew();
+                var args  = Download(sut, new Uri(server.Url!), path, 0, null);
+
+                // Assert
+                Assert.Less(timer.Elapsed, TimeSpan.FromSeconds(8));
+                Assert.IsFalse(args.Cancelled);
+                Assert.AreEqual(WebExceptionStatus.Timeout, (args.Error as WebException)?.Status);
+                FileAssert.DoesNotExist(path);
+            }
+        }
+
+        [Test]
+        public void DownloadFileAsyncWithResume_SlowBody_DoesNotTimeOut()
+        {
+            // Arrange
+            // The time limit is for starting to respond, not for the whole download
+            using (var tempDir = new TemporaryDirectory())
+            using (var server  = new RawHttpServer(12, stream =>
+                                                         {
+                                                             stream.Write(new byte[] { 1, 2, 3, 4, 5, 6 }, 0, 6);
+                                                             Thread.Sleep(2000);
+                                                             stream.Write(new byte[] { 7, 8, 9, 10, 11, 12 }, 0, 6);
+                                                         }))
+            {
+                var path = Path.Combine(tempDir, "target.zip");
+                var sut  = new ResumingWebClient() { ResponseTimeoutMs = 1000 };
+
+                // Act
+                var args = Download(sut, server.Url, path, 12, null);
+
+                // Assert
+                Assert.IsNull(args.Error);
+                CollectionAssert.AreEqual(Enumerable.Range(1, 12), File.ReadAllBytes(path));
             }
         }
 
