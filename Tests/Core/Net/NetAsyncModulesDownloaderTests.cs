@@ -513,6 +513,40 @@ namespace Tests.Core.Net
             Assert.IsTrue(Task.Run(() => sut.DownloadModules(Array.Empty<CkanModule>())).Wait(timeout));
         }
 
+        [TestCase(true),
+         TestCase(false)]
+        public void DownloadModules_FirstURLHasWrongFile_TriesNextURL(bool nextIsGood)
+        {
+            // Arrange
+            var contents = File.ReadAllBytes(TestData.DogeCoinFlagZip());
+            var wrong    = WrongContents(contents);
+            var next     = nextIsGood ? contents : wrong;
+            using (var bad      = new RawHttpServer(wrong.Length, stream => stream.Write(wrong, 0, wrong.Length)))
+            using (var fallback = new RawHttpServer(next.Length,  stream => stream.Write(next,  0, next.Length)))
+            {
+                var module = ModuleWithURLs("HashedMod", contents, bad.Url, fallback.Url);
+                var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+                // Act
+                var task = Task.Run(() => sut.DownloadModules(new CkanModule[] { module }));
+
+                // Assert
+                if (nextIsGood)
+                {
+                    Assert.IsTrue(task.Wait(timeout), "Download never finished");
+                    CollectionAssert.AreEqual(contents, File.ReadAllBytes(cache!.GetCachedFilename(module)!));
+                }
+                else
+                {
+                    var exc = Assert.Throws<AggregateException>(() => task.Wait(timeout))
+                                    !.InnerException as ModuleDownloadErrorsKraken;
+                    Assert.IsInstanceOf<InvalidModuleFileKraken>(exc?.Exceptions.Single().Value);
+                    Assert.IsFalse(cache!.IsCached(module));
+                }
+                FileAssert.DoesNotExist(cache!.GetInProgressFileName(module)!);
+            }
+        }
+
         private static readonly TimeSpan timeout = TimeSpan.FromSeconds(20);
 
         private void WaitUntilCached(CkanModule module)

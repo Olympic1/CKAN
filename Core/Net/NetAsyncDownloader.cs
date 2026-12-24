@@ -381,9 +381,7 @@ namespace CKAN
                 // Check whether there are any alternate download URLs remaining
                 if (!canceled && dl.HaveMoreUris)
                 {
-                    dl.NextUri();
-                    // Either re-queue this or start the next one, depending on active downloads
-                    DownloadModule(dl);
+                    TryNextUri(dl);
                     // Check the host that just failed for queued downloads
                     PopFromQueue(doneUri.Host);
                     // Short circuit the completion process so the fallback can run
@@ -409,6 +407,15 @@ namespace CKAN
                 // Tell calling code that this file is ready
                 onOneCompleted?.Invoke(dl.target, dl.error, etag, hash);
             }
+            catch (InvalidModuleFileKraken exc)
+            when (dl.HaveMoreUris && !cancelToken.IsCancellationRequested)
+            {
+                // This host gave us the wrong file, but another one might have the right one.
+                // The bad file is already deleted, so this will start from scratch.
+                log.InfoFormat("Invalid file from {0}: {1}", doneUri, exc.Message);
+                TryNextUri(dl);
+                return;
+            }
             catch (Exception exc)
             {
                 // Capture anything that goes wrong with the post-download process as well
@@ -426,6 +433,22 @@ namespace CKAN
                     log.DebugFormat("Triggering completion at {0} completed, {1} started, {2} queued", completed_downloads, downloads.Count, queuedDownloads.Count);
                     triggerCompleted();
                 }
+            }
+        }
+
+        /// <summary>
+        /// Fall back to a download's next URL.
+        /// Either re-queues it or starts it, depending on active downloads.
+        /// </summary>
+        private void TryNextUri(DownloadPart dl)
+        {
+            // Without this, two threads could both start a download from the same host
+            lock (dlMutex)
+            {
+                dl.NextUri();
+                // Zero would mean that it's done and doesn't occupy its host
+                dl.bytesLeft = Math.Max(1, dl.size);
+                DownloadModule(dl);
             }
         }
     }
