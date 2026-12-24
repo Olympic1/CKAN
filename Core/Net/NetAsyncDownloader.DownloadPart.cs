@@ -18,6 +18,10 @@ namespace CKAN
             public long       bytesLeft;
             public long       size;
             public Exception? error;
+            /// <summary>
+            /// True if succeeded or failed with no more URLs to try, including storing to cache
+            /// </summary>
+            public bool       completed;
 
             // Number of target URLs already tried and failed
             private int triedDownloads;

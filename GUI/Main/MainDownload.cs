@@ -13,6 +13,8 @@ namespace CKAN.GUI
     public partial class Main
     {
         private NetAsyncModulesDownloader? downloader;
+        // All mods requested since the worker started, including the ones added later
+        private readonly List<GUIMod> downloadingMods = new List<GUIMod>();
 
         private void ModInfo_OnDownloadClick(GUIMod gmod)
         {
@@ -22,12 +24,16 @@ namespace CKAN.GUI
         private void StartDownloads(IReadOnlyCollection<GUIMod> modules)
         {
             ShowWaitDialog();
-            if (downloader != null)
+            lock (downloadingMods)
+            {
+                downloadingMods.AddRange(modules);
+            }
+            if (downloader is NetAsyncModulesDownloader activeDownloader)
             {
                 Task.Run(() =>
                 {
                     // Just pass to the existing worker
-                    downloader.DownloadModules(modules.Select(m => m.Module));
+                    activeDownloader.DownloadModules(modules.Select(m => m.Module));
                 });
             }
             else
@@ -46,7 +52,6 @@ namespace CKAN.GUI
         private void CacheMods(object? sender, DoWorkEventArgs? e)
         {
             if (e != null
-                && e.Argument is IReadOnlyCollection<GUIMod> modules
                 && Manager?.Cache != null)
             {
                 var cancelTokenSrc = new CancellationTokenSource();
@@ -60,12 +65,13 @@ namespace CKAN.GUI
                 {
                     try
                     {
-                        downloader.DownloadModules(modules.Where(m => !m.IsCached)
-                                                          .Select(m => m.Module));
+                        downloader.DownloadModules(DownloadingMods().Where(m => !m.IsCached)
+                                                                    .Select(m => m.Module));
                         done = true;
                     }
                     catch (ModuleDownloadErrorsKraken k)
                     {
+                        var modules = DownloadingMods();
                         DownloadsFailedDialog? dfd = null;
                         Util.Invoke(this, () =>
                         {
@@ -96,11 +102,24 @@ namespace CKAN.GUI
             }
         }
 
+        [ForbidGUICalls]
+        private IReadOnlyCollection<GUIMod> DownloadingMods()
+        {
+            lock (downloadingMods)
+            {
+                return downloadingMods.Distinct().ToArray();
+            }
+        }
+
         public void PostModCaching(object? sender, RunWorkerCompletedEventArgs? e)
         {
             if (downloader != null)
             {
                 downloader = null;
+            }
+            lock (downloadingMods)
+            {
+                downloadingMods.Clear();
             }
             // Can't access e.Result if there's an error
             if (e?.Error != null)

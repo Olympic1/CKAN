@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
 
 using NUnit.Framework;
 using WireMock.Server;
@@ -407,6 +409,154 @@ namespace Tests.Core.Net
                 // Assert
                 FileAssert.AreEqual(path, cache!.GetCachedFilename(module)!);
                 Assert.AreEqual(1, fallback.LogEntries.Count());
+            }
+        }
+
+        [Test]
+        public void DownloadModules_CalledWhileInProgress_BothFinish()
+        {
+            // Arrange
+            var contents = File.ReadAllBytes(TestData.DogeCoinFlagZip());
+            using (var started = new ManualResetEvent(false))
+            using (var resume  = new ManualResetEvent(false))
+            using (var slow    = PausingServer(contents, started, resume))
+            using (var fast    = new RawHttpServer(contents.Length,
+                                                   stream => stream.Write(contents, 0, contents.Length)))
+            {
+                var first  = ModuleWithURLs("FirstMod",  contents, slow.Url);
+                // Different host so it doesn't have to wait in the queue
+                var second = ModuleWithURLs("SecondMod", contents, LocalhostUrl(fast));
+                var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+                // Act
+                var firstTask  = Task.Run(() => sut.DownloadModules(new CkanModule[] { first }));
+                Assert.IsTrue(started.WaitOne(timeout), "First download never started");
+                var secondTask = Task.Run(() => sut.DownloadModules(new CkanModule[] { second }));
+                WaitUntilCached(second);
+                resume.Set();
+
+                // Assert
+                Assert.IsTrue(Task.WaitAll(new Task[] { firstTask, secondTask }, timeout), "Downloads never finished");
+                Assert.IsTrue(cache!.IsCached(first));
+            }
+        }
+
+        [Test]
+        public void DownloadModules_CalledWhileInProgressAndFails_FirstCallerGetsError()
+        {
+            // Arrange
+            var contents = File.ReadAllBytes(TestData.DogeCoinFlagZip());
+            var wrong    = WrongContents(contents);
+            using (var started = new ManualResetEvent(false))
+            using (var resume  = new ManualResetEvent(false))
+            using (var sent    = new ManualResetEvent(false))
+            using (var slow    = PausingServer(contents, started, resume))
+            using (var bad     = new RawHttpServer(wrong.Length,
+                                                   stream =>
+                                                   {
+                                                       stream.Write(wrong, 0, wrong.Length);
+                                                       sent.Set();
+                                                   }))
+            {
+                var first  = ModuleWithURLs("FirstMod",  contents, slow.Url);
+                var second = ModuleWithURLs("SecondMod", contents, LocalhostUrl(bad));
+                var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+                // Act
+                var firstTask  = Task.Run(() => sut.DownloadModules(new CkanModule[] { first }));
+                Assert.IsTrue(started.WaitOne(timeout), "First download never started");
+                var secondTask = Task.Run(() => sut.DownloadModules(new CkanModule[] { second }));
+                Assert.IsTrue(sent.WaitOne(timeout), "Second download never started");
+                resume.Set();
+
+                // Assert
+                var exc = Assert.Throws<AggregateException>(() => firstTask.Wait(timeout))
+                                !.InnerException as ModuleDownloadErrorsKraken;
+                CollectionAssert.AreEqual(new CkanModule[] { second },
+                                          exc?.Exceptions.Select(kvp => kvp.Key));
+                Assert.IsTrue(secondTask.Wait(timeout), "Second call never finished");
+                Assert.IsTrue(cache!.IsCached(first));
+                Assert.IsFalse(cache!.IsCached(second));
+            }
+        }
+
+        [Test]
+        public void DownloadModules_SameModuleWhileInProgress_DownloadedOnce()
+        {
+            // Arrange
+            var contents = File.ReadAllBytes(TestData.DogeCoinFlagZip());
+            using (var started = new ManualResetEvent(false))
+            using (var resume  = new ManualResetEvent(false))
+            // This only responds to one request
+            using (var slow    = PausingServer(contents, started, resume))
+            {
+                var module = ModuleWithURLs("FirstMod", contents, slow.Url);
+                var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!);
+
+                // Act
+                var firstTask  = Task.Run(() => sut.DownloadModules(new CkanModule[] { module }));
+                Assert.IsTrue(started.WaitOne(timeout), "First download never started");
+                var secondTask = Task.Run(() => sut.DownloadModules(new CkanModule[] { module }));
+                Assert.IsFalse(secondTask.Wait(500), "Second call should wait for the first");
+                resume.Set();
+
+                // Assert
+                Assert.IsTrue(Task.WaitAll(new Task[] { firstTask, secondTask }, timeout), "Downloads never finished");
+                Assert.IsTrue(cache!.IsCached(module));
+            }
+        }
+
+        [Test]
+        public void DownloadModules_NoModules_Returns()
+        {
+            var sut = new NetAsyncModulesDownloader(new NullUser(), cache!);
+            Assert.IsTrue(Task.Run(() => sut.DownloadModules(Array.Empty<CkanModule>())).Wait(timeout));
+        }
+
+        private static readonly TimeSpan timeout = TimeSpan.FromSeconds(20);
+
+        private void WaitUntilCached(CkanModule module)
+        {
+            Assert.IsTrue(SpinWait.SpinUntil(() => cache!.IsCached(module), timeout),
+                          $"{module} never finished");
+        }
+
+        /// <summary>
+        /// Sends half of the file, then waits for permission to send the rest
+        /// </summary>
+        private static RawHttpServer PausingServer(byte[]           contents,
+                                                   ManualResetEvent started,
+                                                   ManualResetEvent resume)
+            => new RawHttpServer(contents.Length,
+                                 stream =>
+                                 {
+                                     var half = contents.Length / 2;
+                                     stream.Write(contents, 0, half);
+                                     started.Set();
+                                     resume.WaitOne(timeout);
+                                     stream.Write(contents, half, contents.Length - half);
+                                 });
+
+        private static Uri LocalhostUrl(RawHttpServer server)
+            => new UriBuilder(server.Url) { Host = "localhost" }.Uri;
+
+        // Same size so only the hash is different
+        private static byte[] WrongContents(byte[] contents)
+            => contents.Select(b => (byte)(b ^ 1)).ToArray();
+
+        private static CkanModule ModuleWithURLs(string identifier, byte[] contents, params Uri[] urls)
+        {
+            using (var hasher = SHA256.Create())
+            {
+                var sha256 = BitConverter.ToString(hasher.ComputeHash(contents)).Replace("-", "");
+                return CkanModule.FromJson(
+                    $@"{{
+                        ""identifier"":    ""{identifier}"",
+                        ""version"":       ""1.0"",
+                        ""download"":      [ {string.Join(", ", urls.Select(u => $"\"{u}{identifier}.zip\""))} ],
+                        ""download_size"": {contents.Length},
+                        ""download_hash"": {{ ""sha256"": ""{sha256}"" }}
+                    }}");
             }
         }
 

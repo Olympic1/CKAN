@@ -34,13 +34,13 @@ namespace CKAN
                                          string?           userAgent   = null,
                                          CancellationToken cancelToken = default)
         {
-            modules    = new List<CkanModule>();
             downloader = new NetAsyncDownloader(user, SHA256.Create, userAgent, cancelToken);
             // Schedule us to process each module on completion.
             downloader.onOneCompleted += ModuleDownloadComplete;
             downloader.TargetProgress += (target, remaining, total) =>
             {
-                if (targetModules?[target].First() is CkanModule mod)
+                if (targetModules.TryGetValue(target, out CkanModule[]? mods)
+                    && mods.First() is CkanModule mod)
                 {
                     DownloadProgress?.Invoke(mod, remaining, total);
                 }
@@ -79,43 +79,41 @@ namespace CKAN
         /// </summary>
         public void DownloadModules(IEnumerable<CkanModule> modules)
         {
-            var activeURLs = this.modules.SelectMany(m => m.download ?? Enumerable.Empty<Uri>())
-                                         .OfType<Uri>()
-                                         .ToHashSet();
+            var activeURLs = downloader.ActiveTargets
+                                       .SelectMany(target => target.urls)
+                                       .ToHashSet();
             var moduleGroups = CkanModule.GroupByDownloads(modules);
             // Make sure we have enough space to download and cache
             cache.CheckFreeSpace(moduleGroups.Sum(grp => grp.First().download_size));
-            // Add all the requested modules
-            this.modules.AddRange(moduleGroups.SelectMany(grp => grp));
 
             var preferredHosts = ServiceLocator.Container.Resolve<IConfiguration>().PreferredHosts;
-            targetModules = moduleGroups
+            var newTargets = moduleGroups
                 // Skip any group that already has a URL in progress
                 .Where(grp => grp.All(mod => mod.download?.All(dlUri => !activeURLs.Contains(dlUri)) ?? false))
                 // Each group gets one target containing all the URLs
                 .ToDictionary(grp => TargetFromModuleGroup(grp, preferredHosts),
                               grp => grp.ToArray());
+            // Add to the existing targets because other downloads may still be in progress
+            foreach (var kvp in newTargets)
+            {
+                targetModules.TryAdd(kvp.Key, kvp.Value);
+            }
             try
             {
                 // Start the downloads!
-                downloader.DownloadAndWait(targetModules.Keys);
-                this.modules.Clear();
-                targetModules.Clear();
+                downloader.DownloadAndWait(newTargets.Keys);
                 AllComplete?.Invoke();
             }
             catch (DownloadErrorsKraken kraken)
             {
-                // Associate the errors with the affected modules
-                var exc = new ModuleDownloadErrorsKraken(
+                // Associate the errors with the affected modules,
+                // which may include modules requested by other calls while we were waiting
+                throw new ModuleDownloadErrorsKraken(
                     kraken.Exceptions
                           .SelectMany(kvp => targetModules[kvp.Key]
                                              .Select(m => new KeyValuePair<CkanModule, Exception>(
                                                               m, kvp.Value.GetBaseException())))
                           .ToList());
-                // Clear this.modules because we're done with these
-                this.modules.Clear();
-                targetModules.Clear();
-                throw exc;
             }
         }
 
@@ -176,7 +174,7 @@ namespace CKAN
                                             string?                           etag,
                                             string?                           sha256)
         {
-            if (target is NetAsyncDownloader.DownloadTargetFile fileTarget && targetModules != null)
+            if (target is NetAsyncDownloader.DownloadTargetFile fileTarget)
             {
                 var url      = fileTarget.urls.First();
                 var filename = fileTarget.filename;
@@ -266,8 +264,9 @@ namespace CKAN
 
         private const    string                  defaultMimeType = "application/octet-stream";
 
-        private readonly List<CkanModule>         modules;
-        private          Dictionary<NetAsyncDownloader.DownloadTarget, CkanModule[]>? targetModules;
+        // Never cleared because each call makes its own targets, and other calls might still need theirs
+        private readonly ConcurrentDictionary<NetAsyncDownloader.DownloadTarget, CkanModule[]> targetModules
+            = new ConcurrentDictionary<NetAsyncDownloader.DownloadTarget, CkanModule[]>();
         private readonly NetAsyncDownloader       downloader;
         private          IUser                    User => downloader.User;
         private readonly NetModuleCache           cache;
