@@ -62,7 +62,9 @@ namespace CKAN.GUI
                 currentUser.RaiseMessage(Properties.Resources.MainRepoScanning);
                 log.Debug("Scanning before repo update");
                 var regMgr = RegistryManager.Instance(CurrentInstance, repoData);
-                bool scanChanged = regMgr.ScanUnmanagedFiles();
+                // This mostly waits for the disk, so do it while we load the old data
+                var findDllsTask = Task.Run(regMgr.FindDlls);
+                bool scanChanged = false;
 
                 var registry = regMgr.registry;
 
@@ -75,18 +77,29 @@ namespace CKAN.GUI
                 // Only show its progress if we end up waiting for it, to keep the network messages visible.
                 var instance         = CurrentInstance;
                 var showLoadProgress = false;
-                var oldModulesTask   = Task.Run(() => GetIncompatibilities(
-                    registry, instance,
-                    new ProgressImmediate<int>(p =>
-                    {
-                        if (Volatile.Read(ref showLoadProgress))
+                var oldModulesTask   = Task.Run(() =>
+                {
+                    repoData.Prepopulate(
+                        registry.Repositories.Values.ToList(),
+                        new ProgressImmediate<int>(p =>
                         {
-                            currentUser.RaiseProgress(Properties.Resources.LoadingCachedRepoData, p);
-                        }
-                    })));
+                            if (Volatile.Read(ref showLoadProgress))
+                            {
+                                currentUser.RaiseProgress(Properties.Resources.LoadingCachedRepoData, p);
+                            }
+                        }));
+                    // Manually installed DLLs can affect compatibility, so register them first
+                    scanChanged = regMgr.ScanUnmanagedFiles(findDllsTask.GetAwaiter().GetResult());
+                    return GetIncompatibilities(registry, instance);
+                });
                 Dictionary<string, bool> waitForOldModules()
                 {
                     Volatile.Write(ref showLoadProgress, true);
+                    if (!findDllsTask.IsCompleted)
+                    {
+                        // Tell the user what we're waiting for
+                        currentUser.RaiseMessage(Properties.Resources.MainRepoScanning);
+                    }
                     // Throws the original exception, if any, instead of an AggregateException
                     return oldModulesTask.GetAwaiter().GetResult();
                 }
@@ -122,11 +135,12 @@ namespace CKAN.GUI
                                     throw new CancelledActionKraken();
                                 }
 
+                                var oldModules = waitForOldModules();
                                 if (updateResult == RepositoryDataManager.UpdateResult.NoChanges && scanChanged)
                                 {
                                     updateResult = RepositoryDataManager.UpdateResult.Updated;
                                 }
-                                e.Result = new RepoResult(updateResult, waitForOldModules(), refreshWithoutChanges);
+                                e.Result = new RepoResult(updateResult, oldModules, refreshWithoutChanges);
 
                                 // If we make it to the end, we are done
                                 transaction.Complete();
@@ -186,18 +200,15 @@ namespace CKAN.GUI
         }
 
         /// <summary>
-        /// Load the cached data if needed and check which modules are compatible
+        /// Check which modules are compatible
         /// </summary>
         /// <returns>
         /// Mapping from identifiers to true if incompatible, false if compatible
         /// </returns>
         [ForbidGUICalls]
-        private Dictionary<string, bool> GetIncompatibilities(Registry       registry,
-                                                              GameInstance   instance,
-                                                              IProgress<int> progress)
+        private Dictionary<string, bool> GetIncompatibilities(Registry     registry,
+                                                              GameInstance instance)
         {
-            repoData.Prepopulate(registry.Repositories.Values.ToList(), progress);
-
             var stabilityTolerance = instance.StabilityToleranceConfig;
             var versionCriteria    = instance.VersionCriteria();
             var oldModules = registry.CompatibleModules(stabilityTolerance, versionCriteria)

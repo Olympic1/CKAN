@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Collections.Generic;
 using System.Windows.Forms;
 using System.ComponentModel;
+using System.Threading.Tasks;
 #if NET5_0_OR_GREATER
 using System.Runtime.Versioning;
 #endif
@@ -1651,6 +1652,9 @@ namespace CKAN.GUI
             var regMgr = RegistryManager.Instance(currentInstance, repoData);
             IRegistryQuerier registry = regMgr.registry;
 
+            // This mostly waits for the disk, so do it while we load the cached data
+            var findDllsTask = Task.Run(regMgr.FindDlls);
+
             repoData.Prepopulate(
                 registry.Repositories.Values.ToList(),
                 new ProgressImmediate<int>(p => user?.RaiseProgress(
@@ -1663,7 +1667,7 @@ namespace CKAN.GUI
             }
 
             RaiseMessage?.Invoke(Properties.Resources.MainRepoScanning);
-            regMgr.ScanUnmanagedFiles();
+            regMgr.ScanUnmanagedFiles(findDllsTask.GetAwaiter().GetResult());
 
             RaiseMessage?.Invoke(Properties.Resources.MainModListLoadingInstalled);
 
