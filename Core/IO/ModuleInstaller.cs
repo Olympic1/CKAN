@@ -765,8 +765,9 @@ namespace CKAN.IO
                     {
                         // Windows silently changes paths ending with spaces, get the name it actually used
                         fullPath = CKANPathUtils.NormalizePath(writer.Name);
-                        // 4k is the block size on practically every disk and OS.
-                        byte[] buffer = new byte[4096];
+                        // Bigger than the block size of the disk, because fewer writes are faster.
+                        // Buffers over 85000 bytes are more expensive for the garbage collector.
+                        byte[] buffer = new byte[80 * 1024];
                         progress?.Report(0);
                         StreamUtils.Copy(zipStream, writer, buffer,
                                          // This doesn't fire at all if the interval never elapses
