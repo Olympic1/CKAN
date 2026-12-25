@@ -140,13 +140,15 @@ namespace CKAN
         /// <param name="downloader">The object that will do the actual downloading for us</param>
         /// <param name="user">Object for reporting messages and progress to the UI</param>
         /// <param name="userAgent">User agent string to send with the request</param>
+        /// <param name="beforeChanges">Called after the network calls and before the cached data is changed in memory or on disk, so callers can still use the old data till this returns</param>
         /// <returns>Updated if we changed any of the available modules, NoChanges if already up to date</returns>
         public UpdateResult Update(IReadOnlyCollection<Repository> repos,
                                    IGame                           game,
                                    bool                            skipETags,
                                    NetAsyncDownloader              downloader,
                                    IUser                           user,
-                                   string?                         userAgent = null)
+                                   string?                         userAgent     = null,
+                                   Action?                         beforeChanges = null)
         {
             // Get latest copy of the game versions data (remote build map)
             user.RaiseMessage(Properties.Resources.NetRepoUpdatingBuildMap);
@@ -162,6 +164,7 @@ namespace CKAN
                                 .ToArray();
             if (toUpdate.Length < 1)
             {
+                beforeChanges?.Invoke();
                 // Update timestamp for already up to date repos
                 foreach (var f in repos.Select(GetRepoDataPath))
                 {
@@ -182,6 +185,7 @@ namespace CKAN
                                       .OfType<NetAsyncDownloader.DownloadTargetStream>()
                                       .ToArray();
                 downloader.DownloadAndWait(targets);
+                beforeChanges?.Invoke();
 
                 // If we get to this point, the downloads were successful
                 // Load them

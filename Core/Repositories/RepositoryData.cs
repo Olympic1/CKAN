@@ -169,6 +169,9 @@ namespace CKAN
             var modules = json.Properties().ToArray();
             return Partitioner.Create(modules, true)
                               .AsParallel()
+                              // Leave some thread pool threads for the network calls that can run at the same time,
+                              // otherwise they have to wait for us. This is not slower than using all of them.
+                              .WithDegreeOfParallelism(Math.Max(2, Environment.ProcessorCount * 3 / 4))
                               .WithMergeOptions(ParallelMergeOptions.NotBuffered)
                               .Select(prop => new KeyValuePair<string, AvailableModule?>(
                                                   prop.Key,
@@ -286,14 +289,15 @@ namespace CKAN
                                            entry.Offset));
 
         private static ArchiveList AggregateArchiveEntries(ParallelQuery<ArchiveEntry?> entries)
-            => entries.Aggregate(new ArchiveList(new List<CkanModule>(), null, null, null, false),
+            => entries.Aggregate(// Each thread gets its own list, so we can add to it without making copies
+                                 () => new ArchiveList(new List<CkanModule>(), null, null, null, false),
                                  (subtotal, item) =>
                                     item == null
                                          ? subtotal
                                          : new ArchiveList(
                                              item.Item1 == null
                                                  ? subtotal.Item1
-                                                 : subtotal.Item1.Append(item.Item1).ToList(),
+                                                 : AddTo(subtotal.Item1, item.Item1),
                                              subtotal.Item2 ?? item.Item2,
                                              subtotal.Item3 ?? item.Item3,
                                              subtotal.Item4 ?? item.Item4,
@@ -308,6 +312,12 @@ namespace CKAN
                                                         total.Item4 ?? subtotal.Item4,
                                                         total.Item5 || subtotal.Item5),
                                  total => total);
+
+        private static List<T> AddTo<T>(List<T> list, T item)
+        {
+            list.Add(item);
+            return list;
+        }
 
         private static ArchiveEntry? getArchiveEntry(string        filename,
                                                      Func<string?> getContents,
