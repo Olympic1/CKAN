@@ -195,6 +195,8 @@ public sealed class RepackCkanTask : FrostingTask<BuildContext>
                                       Runtime           = "win-x64",
                                       PublishSingleFile = true,
                                       SelfContained     = true,
+                                      // Halves the size, so the first launch reads less from disk
+                                      EnableCompressionInSingleFile = true,
                                   });
             context.CopyFile(context.Paths.OutDirectory.Combine("CKAN-CmdLine")
                                                        .Combine(context.BuildConfiguration)
