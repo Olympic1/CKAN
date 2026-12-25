@@ -72,6 +72,10 @@ namespace CKAN.CmdLine
             }
             log.Info("CKAN started.");
 
+            #if NET5_0_OR_GREATER
+            AssemblyPreloader.Start();
+            #endif
+
             // Force-allow TLS 1.2 for HTTPS URLs, because GitHub requires it.
             // This is on by default in .NET 4.6, but not in 4.5.
             #pragma warning disable SYSLIB0014
