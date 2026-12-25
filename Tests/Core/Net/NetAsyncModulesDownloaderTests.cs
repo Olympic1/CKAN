@@ -547,6 +547,56 @@ namespace Tests.Core.Net
             }
         }
 
+        [Test]
+        public void DownloadModules_Canceled_StopsAndSkipsQueue([Values(false, true)] bool joined)
+        {
+            // Arrange
+            var contents = File.ReadAllBytes(TestData.DogeCoinFlagZip());
+            var queuedStarted = false;
+            using (var cancelSrc = new CancellationTokenSource())
+            using (var started   = new ManualResetEvent(false))
+            using (var stop      = new ManualResetEvent(false))
+            using (var slow      = new RawHttpServer(contents.Length,
+                                                     stream =>
+                                                     {
+                                                         // Trickle so there's always some progress
+                                                         for (int i = 0; i < contents.Length && !stop.WaitOne(50); ++i)
+                                                         {
+                                                             stream.Write(contents, i, 1);
+                                                             started.Set();
+                                                         }
+                                                     }))
+            // Same host, so this has to wait in the queue
+            using (var queued    = new RawHttpServer(contents.Length,
+                                                     stream => queuedStarted = true))
+            {
+                var first  = ModuleWithURLs("FirstMod",  contents, slow.Url);
+                var second = ModuleWithURLs("SecondMod", contents, queued.Url);
+                var sut    = new NetAsyncModulesDownloader(new NullUser(), cache!, null, cancelSrc.Token);
+
+                // Act
+                var firstTask  = Task.Run(() => sut.DownloadModules(joined ? new CkanModule[] { first }
+                                                                           : new CkanModule[] { first, second }));
+                Assert.IsTrue(started.WaitOne(timeout), "First download never started");
+                var secondTask = joined ? Task.Run(() => sut.DownloadModules(new CkanModule[] { second }))
+                                        : Task.CompletedTask;
+                Thread.Sleep(300);
+                cancelSrc.Cancel();
+
+                // Assert
+                var exc = Assert.Throws<AggregateException>(() => firstTask.Wait(timeout));
+                Assert.IsInstanceOf<CancelledActionKraken>(exc!.InnerException);
+                Assert.IsTrue(secondTask.Wait(timeout), "Second call never finished");
+                // Give the aborted download time to let go of its file
+                Thread.Sleep(500);
+                stop.Set();
+                Assert.IsFalse(queuedStarted, "Queued download was started");
+                Assert.IsFalse(cache!.IsCached(first));
+                Assert.IsFalse(cache!.IsCached(second));
+                Assert.DoesNotThrow(() => File.Delete(cache!.GetInProgressFileName(first)!.FullName));
+            }
+        }
+
         private static readonly TimeSpan timeout = TimeSpan.FromSeconds(20);
 
         private void WaitUntilCached(CkanModule module)
