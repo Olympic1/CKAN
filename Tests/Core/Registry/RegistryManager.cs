@@ -410,5 +410,61 @@ namespace Tests.Core.Registry
                 Assert.AreEqual(found, changed);
             }
         }
+
+        [Test]
+        public void FindDlls_WithManyFolders_FindsAll()
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                // More folders per level than we open at once
+                var relPaths = Enumerable.Range(1, 30)
+                                         .SelectMany(i => new string[]
+                                                          {
+                                                              $"GameData/Mod{i:D2}/Outer{i:D2}.dll",
+                                                              $"GameData/Mod{i:D2}/Plugins/Inner{i:D2}.dll",
+                                                          })
+                                         .ToArray();
+                foreach (var file in relPaths.Select(p => new FileInfo(dispInst.KSP.ToAbsoluteGameDir(p))))
+                {
+                    file.Directory!.Create();
+                    File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+                }
+
+                // Act
+                var dlls = regMgr.FindDlls();
+
+                // Assert
+                CollectionAssert.AreEquivalent(relPaths, dlls.Values);
+            }
+        }
+
+        [Test]
+        public void FindDlls_WithDuplicateIdentifiers_PrefersLeastNested()
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                foreach (var file in new string[]
+                                     {
+                                         "GameData/AAA/Nested/Deeper/Example.dll",
+                                         "GameData/ZZZ/Example.dll",
+                                     }.Select(p => new FileInfo(dispInst.KSP.ToAbsoluteGameDir(p))))
+                {
+                    file.Directory!.Create();
+                    File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+                }
+
+                // Act
+                var dlls = regMgr.FindDlls();
+
+                // Assert
+                CollectionAssert.AreEqual(new string[] { "GameData/ZZZ/Example.dll" }, dlls.Values);
+            }
+        }
     }
 }

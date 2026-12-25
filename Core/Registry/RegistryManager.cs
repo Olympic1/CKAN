@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.ComponentModel;
 using System.Reflection;
 using System.Diagnostics.CodeAnalysis;
@@ -625,23 +627,57 @@ namespace CKAN
         private IEnumerable<string> FilesOutsideFolders(string          absDir,
                                                         HashSet<string> skipFolders)
         {
-            var pending = new Queue<DirectoryInfo>();
-            pending.Enqueue(new DirectoryInfo(absDir));
-            while (pending.Count > 0)
+            // Go one level at a time to return the files in a predictable order
+            var folders = new DirectoryInfo[] { new DirectoryInfo(absDir) };
+            while (folders.Length > 0)
             {
-                foreach (var info in pending.Dequeue().EnumerateFileSystemInfos())
+                var contents = GetContents(folders);
+                foreach (var file in contents.OfType<FileInfo>())
                 {
-                    if (info is not DirectoryInfo dir)
-                    {
-                        yield return info.FullName;
-                    }
-                    else if (!skipFolders.Contains(gameInstance.ToRelativeGameDir(dir.FullName)))
-                    {
-                        pending.Enqueue(dir);
-                    }
+                    yield return file.FullName;
                 }
+                folders = contents.OfType<DirectoryInfo>()
+                                  .Where(dir => !skipFolders.Contains(gameInstance.ToRelativeGameDir(dir.FullName)))
+                                  .ToArray();
             }
         }
+
+        /// <summary>
+        /// Get the contents of several folders at once.
+        /// A hard drive can handle simultaneous requests in a more efficient order,
+        /// which is about twice as fast if they aren't in the OS's disk cache.
+        /// </summary>
+        /// <param name="folders">The folders to open</param>
+        /// <returns>
+        /// The files and folders in the given folders, in the same order
+        /// </returns>
+        private static FileSystemInfo[] GetContents(DirectoryInfo[] folders)
+        {
+            var contents = new FileSystemInfo[folders.Length][];
+            int last     = -1;
+            void worker()
+            {
+                for (int i = Interlocked.Increment(ref last);
+                     i < folders.Length;
+                     i = Interlocked.Increment(ref last))
+                {
+                    contents[i] = folders[i].GetFileSystemInfos();
+                }
+            }
+            // These mostly wait for the disk, so don't take threads from the thread pool.
+            // GetResult throws the original exception, if any, instead of an AggregateException.
+            Task.WhenAll(Enumerable.Range(0, Math.Min(maxFoldersAtOnce, folders.Length))
+                                   .Select(_ => Task.Factory.StartNew(worker,
+                                                                      CancellationToken.None,
+                                                                      TaskCreationOptions.LongRunning,
+                                                                      TaskScheduler.Default)))
+                .GetAwaiter()
+                .GetResult();
+            return contents.SelectMany(infos => infos)
+                           .ToArray();
+        }
+
+        private const int maxFoldersAtOnce = 8;
 
         /// <summary>
         /// Look for DLC installed in GameData
