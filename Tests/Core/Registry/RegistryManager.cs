@@ -373,5 +373,98 @@ namespace Tests.Core.Registry
                     registry.InstalledDlls.Select(registry.DllPath));
             }
         }
+
+        [Test,
+            // Stock folders at any depth
+            TestCase("GameData/Squad/Plugins/InSquad.dll",        false),
+            TestCase("GameData/Squad/SomeMod/Plugins/Deeper.dll", false),
+            TestCase("GameData/SquadExpansion/Foo/InDLC.dll",     false),
+            // Similar names and nested folders with the same name aren't stock
+            TestCase("GameData/SquadMod/InSquadMod.dll",          true),
+            TestCase("GameData/MyMod/Squad/Nested.dll",           true),
+            // Everything else at any depth
+            TestCase("GameData/Loose.dll",                        true),
+            TestCase("GameData/MyMod/Plugins/x64/Deep.DLL",       true),
+            TestCase("GameData/MyMod/Plugins/NotADll.txt",        false),
+        ]
+        public void ScanUnmanagedFiles_WithFolders_SkipsStockOnly(string relPath, bool found)
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                var file = new FileInfo(dispInst.KSP.ToAbsoluteGameDir(relPath));
+                file.Directory!.Create();
+                File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+
+                // Act
+                var dlls    = regMgr.FindDlls();
+                var changed = regMgr.ScanUnmanagedFiles(dlls);
+
+                // Assert
+                var expected = found ? new string[] { relPath } : Array.Empty<string>();
+                CollectionAssert.AreEqual(expected, dlls.Values);
+                CollectionAssert.AreEqual(expected,
+                                          regMgr.registry.InstalledDlls.Select(regMgr.registry.DllPath));
+                Assert.AreEqual(found, changed);
+            }
+        }
+
+        [Test]
+        public void FindDlls_WithManyFolders_FindsAll()
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                // More folders per level than we open at once
+                var relPaths = Enumerable.Range(1, 30)
+                                         .SelectMany(i => new string[]
+                                                          {
+                                                              $"GameData/Mod{i:D2}/Outer{i:D2}.dll",
+                                                              $"GameData/Mod{i:D2}/Plugins/Inner{i:D2}.dll",
+                                                          })
+                                         .ToArray();
+                foreach (var file in relPaths.Select(p => new FileInfo(dispInst.KSP.ToAbsoluteGameDir(p))))
+                {
+                    file.Directory!.Create();
+                    File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+                }
+
+                // Act
+                var dlls = regMgr.FindDlls();
+
+                // Assert
+                CollectionAssert.AreEquivalent(relPaths, dlls.Values);
+            }
+        }
+
+        [Test]
+        public void FindDlls_WithDuplicateIdentifiers_PrefersLeastNested()
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                foreach (var file in new string[]
+                                     {
+                                         "GameData/AAA/Nested/Deeper/Example.dll",
+                                         "GameData/ZZZ/Example.dll",
+                                     }.Select(p => new FileInfo(dispInst.KSP.ToAbsoluteGameDir(p))))
+                {
+                    file.Directory!.Create();
+                    File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+                }
+
+                // Act
+                var dlls = regMgr.FindDlls();
+
+                // Assert
+                CollectionAssert.AreEqual(new string[] { "GameData/ZZZ/Example.dll" }, dlls.Values);
+            }
+        }
     }
 }

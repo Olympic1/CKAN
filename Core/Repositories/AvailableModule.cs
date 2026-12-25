@@ -4,12 +4,10 @@ using System.Text;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
-using System.Runtime.Serialization;
 using System.Diagnostics.CodeAnalysis;
 
 using log4net;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Serialization;
 
 using CKAN.Configuration;
 using CKAN.Versioning;
@@ -26,10 +24,9 @@ namespace CKAN
     public class AvailableModule
     {
         [JsonIgnore]
-        private string identifier;
+        private readonly string identifier;
 
         /// <param name="identifier">The module to keep track of</param>
-        [JsonConstructor]
         private AvailableModule(string identifier)
         {
             this.identifier = identifier;
@@ -44,12 +41,42 @@ namespace CKAN
             }
         }
 
-        [OnDeserialized]
-        internal void DeserialisationFixes(StreamingContext context)
+        private AvailableModule(SortedDictionary<ModuleVersion, CkanModule> versions)
+            : this(versions.Values.Last().identifier)
         {
-            identifier = module_version.Values.Select(m => m.identifier)
-                                              .Last();
+            module_version = versions;
             Debug.Assert(module_version.Values.All(m => identifier.Equals(m.identifier)));
+        }
+
+        /// <summary>
+        /// Load a previously saved AvailableModule.
+        /// Versions that can't be parsed are left out, so one bad version doesn't lose the others.
+        /// </summary>
+        /// <param name="json">The JSON for this module</param>
+        /// <returns>The module, or null if it has no usable versions</returns>
+        internal static AvailableModule? FromJson(RawJson json)
+        {
+            var versions = new SortedDictionary<ModuleVersion, CkanModule>();
+            foreach (var kvp in json.Properties()
+                                    .Where(prop => prop.Key == nameof(module_version)
+                                                   && !prop.Value.IsNull)
+                                    .SelectMany(prop => prop.Value.Properties()))
+            {
+                try
+                {
+                    if (kvp.Value.Deserialize<CkanModule>() is CkanModule module)
+                    {
+                        // The key can be written differently than module.version (1.0001 vs 1.01), so keep it
+                        versions.Add(new ModuleVersion(kvp.Key), module);
+                    }
+                }
+                catch (Exception exc)
+                {
+                    log.Warn($"Failed to deserialize {kvp.Key}: {kvp.Value}", exc);
+                }
+            }
+            return versions.Count > 0 ? new AvailableModule(versions)
+                                      : null;
         }
 
         /// <summary>
@@ -65,19 +92,8 @@ namespace CKAN
         // The map of versions -> modules, that's what we're about!
         // First element is the oldest version, last is the newest.
         [JsonProperty]
-        [JsonConverter(typeof(JsonLeakySortedDictionaryConverter<ModuleVersion, CkanModule>))]
         internal SortedDictionary<ModuleVersion, CkanModule> module_version =
             new SortedDictionary<ModuleVersion, CkanModule>();
-
-        [OnError]
-        #pragma warning disable IDE0051, IDE0060
-        private static void OnError(StreamingContext context, ErrorContext errorContext)
-        #pragma warning restore IDE0051, IDE0060
-        {
-            log.WarnFormat("Discarding CkanModule, failed to parse {0}: {1}",
-                errorContext.Path, errorContext.Error.GetBaseException().Message);
-            errorContext.Handled = true;
-        }
 
         /// <summary>
         /// Record the given module version as being available.

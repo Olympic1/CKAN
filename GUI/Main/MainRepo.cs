@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Timers;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Linq;
 using System.Windows.Forms;
 using Timer = System.Timers.Timer;
@@ -61,111 +62,162 @@ namespace CKAN.GUI
                 currentUser.RaiseMessage(Properties.Resources.MainRepoScanning);
                 log.Debug("Scanning before repo update");
                 var regMgr = RegistryManager.Instance(CurrentInstance, repoData);
-                bool scanChanged = regMgr.ScanUnmanagedFiles();
+                // This mostly waits for the disk, so do it while we load the old data
+                var findDllsTask = Task.Run(regMgr.FindDlls);
+                bool scanChanged = false;
 
-                // Note the current mods' compatibility for the NewlyCompatible filter
                 var registry = regMgr.registry;
-                var stabilityTolerance = CurrentInstance.StabilityToleranceConfig;
 
                 var cancelTokenSrc = new CancellationTokenSource();
                 Wait.OnCancel += cancelTokenSrc.Cancel;
 
-                // Load cached data with progress bars instead of without if not already loaded
-                // (which happens if auto-update is enabled, otherwise this is a no-op).
-                // We need the old data to alert the user of newly compatible modules after update.
-                repoData.Prepopulate(
-                    registry.Repositories.Values.ToList(),
-                    new ProgressImmediate<int>(p => currentUser.RaiseProgress(Properties.Resources.LoadingCachedRepoData, p)));
-
-                var versionCriteria = CurrentInstance.VersionCriteria();
-                var oldModules = registry.CompatibleModules(stabilityTolerance, versionCriteria)
-                                         .ToDictionary(m => m.identifier, m => false);
-                registry.IncompatibleModules(stabilityTolerance, versionCriteria)
-                        .Where(m => !oldModules.ContainsKey(m.identifier))
-                        .ToList()
-                        .ForEach(m => oldModules.Add(m.identifier, true));
-
-                using (var transaction = CkanTransaction.CreateTransactionScope())
+                // Note the current mods' compatibility for the NewlyCompatible filter.
+                // This needs the old data, which takes a while to load if auto-update is enabled
+                // (otherwise it's already loaded), so do it while we wait for the network.
+                // Only show its progress if we end up waiting for it, to keep the network messages visible.
+                var instance         = CurrentInstance;
+                var showLoadProgress = false;
+                var oldModulesTask   = Task.Run(() =>
                 {
-                    // Only way out is to return or throw
-                    while (true)
+                    repoData.Prepopulate(
+                        registry.Repositories.Values.ToList(),
+                        new ProgressImmediate<int>(p =>
+                        {
+                            if (Volatile.Read(ref showLoadProgress))
+                            {
+                                currentUser.RaiseProgress(Properties.Resources.LoadingCachedRepoData, p);
+                            }
+                        }));
+                    // Manually installed DLLs can affect compatibility, so register them first
+                    scanChanged = regMgr.ScanUnmanagedFiles(findDllsTask.GetAwaiter().GetResult());
+                    return GetIncompatibilities(registry, instance);
+                });
+                Dictionary<string, bool> waitForOldModules()
+                {
+                    Volatile.Write(ref showLoadProgress, true);
+                    if (!findDllsTask.IsCompleted)
                     {
-                        var repos = registry.Repositories.Values.ToArray();
-                        try
+                        // Tell the user what we're waiting for
+                        currentUser.RaiseMessage(Properties.Resources.MainRepoScanning);
+                    }
+                    // Throws the original exception, if any, instead of an AggregateException
+                    return oldModulesTask.GetAwaiter().GetResult();
+                }
+
+                try
+                {
+                    using (var transaction = CkanTransaction.CreateTransactionScope())
+                    {
+                        // Only way out is to return or throw
+                        while (true)
                         {
-                            var downloader = new NetAsyncDownloader(currentUser, () => null, userAgent);
-                            downloader.TargetProgress += (target, remaining, total) =>
+                            var repos = registry.Repositories.Values.ToArray();
+                            try
                             {
-                                var repo = repos.FirstOrDefault(r => target.urls.Contains(r.uri));
-                                if (repo != null && total > 0)
+                                var downloader = new NetAsyncDownloader(currentUser, () => null, userAgent);
+                                downloader.TargetProgress += (target, remaining, total) =>
                                 {
-                                    Wait.SetProgress(repo.name, remaining, total);
-                                }
-                            };
+                                    var repo = repos.FirstOrDefault(r => target.urls.Contains(r.uri));
+                                    if (repo != null && total > 0)
+                                    {
+                                        Wait.SetProgress(repo.name, remaining, total);
+                                    }
+                                };
 
-                            currentUser.RaiseMessage(Properties.Resources.MainRepoUpdating);
+                                currentUser.RaiseMessage(Properties.Resources.MainRepoUpdating);
 
-                            var updateResult = repoData.Update(repos, CurrentInstance.Game,
-                                                               forceFullRefresh, downloader, currentUser, userAgent);
+                                var updateResult = repoData.Update(repos, CurrentInstance.Game,
+                                                                   forceFullRefresh, downloader, currentUser, userAgent,
+                                                                   () => waitForOldModules());
 
-                            if (cancelTokenSrc.Token.IsCancellationRequested)
-                            {
-                                throw new CancelledActionKraken();
-                            }
-
-                            if (updateResult == RepositoryDataManager.UpdateResult.NoChanges && scanChanged)
-                            {
-                                updateResult = RepositoryDataManager.UpdateResult.Updated;
-                            }
-                            e.Result = new RepoResult(updateResult, oldModules, refreshWithoutChanges);
-
-                            // If we make it to the end, we are done
-                            transaction.Complete();
-                            return;
-                        }
-                        catch (DownloadErrorsKraken k)
-                        {
-                            log.Debug("Caught download errors kraken");
-                            DownloadsFailedDialog? dfd = null;
-                            Util.Invoke(this, () =>
-                            {
-                                dfd = new DownloadsFailedDialog(
-                                    Properties.Resources.RepoDownloadsFailedMessage,
-                                    Properties.Resources.RepoDownloadsFailedColHdr,
-                                    Properties.Resources.RepoDownloadsFailedAbortBtn,
-                                    k.Exceptions.Select(kvp => new KeyValuePair<object[], Exception>(
-                                        repos.Where(r => kvp.Key.urls.Contains(r.uri))
-                                             .ToArray(),
-                                        kvp.Value)),
-                                    // Rows are only linked to themselves
-                                    (r1, r2) => r1 == r2);
-                                dfd.ShowDialog(this);
-                            });
-                            var skip  = dfd?.Wait()?.Select(r => r as Repository)
-                                                    .OfType<Repository>()
-                                                    .ToArray();
-                            var abort = dfd?.Abort;
-                            dfd?.Dispose();
-                            if (abort ?? false)
-                            {
-                                e.Result = new RepoResult(RepositoryDataManager.UpdateResult.Failed,
-                                                          oldModules, refreshWithoutChanges);
-                                throw new CancelledActionKraken();
-                            }
-                            if (skip != null && skip.Length > 0)
-                            {
-                                foreach (var r in skip)
+                                if (cancelTokenSrc.Token.IsCancellationRequested)
                                 {
-                                    registry.RepositoriesRemove(r.name);
-                                    needRegistrySave = true;
+                                    throw new CancelledActionKraken();
                                 }
-                            }
 
-                            // Loop back around to retry
+                                var oldModules = waitForOldModules();
+                                if (updateResult == RepositoryDataManager.UpdateResult.NoChanges && scanChanged)
+                                {
+                                    updateResult = RepositoryDataManager.UpdateResult.Updated;
+                                }
+                                e.Result = new RepoResult(updateResult, oldModules, refreshWithoutChanges);
+
+                                // If we make it to the end, we are done
+                                transaction.Complete();
+                                return;
+                            }
+                            catch (DownloadErrorsKraken k)
+                            {
+                                log.Debug("Caught download errors kraken");
+                                // We might change the registry below
+                                var oldModules = waitForOldModules();
+                                DownloadsFailedDialog? dfd = null;
+                                Util.Invoke(this, () =>
+                                {
+                                    dfd = new DownloadsFailedDialog(
+                                        Properties.Resources.RepoDownloadsFailedMessage,
+                                        Properties.Resources.RepoDownloadsFailedColHdr,
+                                        Properties.Resources.RepoDownloadsFailedAbortBtn,
+                                        k.Exceptions.Select(kvp => new KeyValuePair<object[], Exception>(
+                                            repos.Where(r => kvp.Key.urls.Contains(r.uri))
+                                                 .ToArray(),
+                                            kvp.Value)),
+                                        // Rows are only linked to themselves
+                                        (r1, r2) => r1 == r2);
+                                    dfd.ShowDialog(this);
+                                });
+                                var skip  = dfd?.Wait()?.Select(r => r as Repository)
+                                                        .OfType<Repository>()
+                                                        .ToArray();
+                                var abort = dfd?.Abort;
+                                dfd?.Dispose();
+                                if (abort ?? false)
+                                {
+                                    e.Result = new RepoResult(RepositoryDataManager.UpdateResult.Failed,
+                                                              oldModules, refreshWithoutChanges);
+                                    throw new CancelledActionKraken();
+                                }
+                                if (skip != null && skip.Length > 0)
+                                {
+                                    foreach (var r in skip)
+                                    {
+                                        registry.RepositoriesRemove(r.name);
+                                        needRegistrySave = true;
+                                    }
+                                }
+
+                                // Loop back around to retry
+                            }
                         }
                     }
                 }
+                finally
+                {
+                    // Don't let this overlap with whatever happens after an error; doesn't throw
+                    Task.WaitAny(oldModulesTask);
+                }
             }
+        }
+
+        /// <summary>
+        /// Check which modules are compatible
+        /// </summary>
+        /// <returns>
+        /// Mapping from identifiers to true if incompatible, false if compatible
+        /// </returns>
+        [ForbidGUICalls]
+        private Dictionary<string, bool> GetIncompatibilities(Registry     registry,
+                                                              GameInstance instance)
+        {
+            var stabilityTolerance = instance.StabilityToleranceConfig;
+            var versionCriteria    = instance.VersionCriteria();
+            var oldModules = registry.CompatibleModules(stabilityTolerance, versionCriteria)
+                                     .ToDictionary(m => m.identifier, m => false);
+            registry.IncompatibleModules(stabilityTolerance, versionCriteria)
+                    .Where(m => !oldModules.ContainsKey(m.identifier))
+                    .ToList()
+                    .ForEach(m => oldModules.Add(m.identifier, true));
+            return oldModules;
         }
 
         private void PostUpdateRepo(object? sender, RunWorkerCompletedEventArgs? e)

@@ -4,7 +4,6 @@ using System.Text;
 using System.Linq;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
-using System.Runtime.Serialization;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -15,6 +14,7 @@ using ICSharpCode.SharpZipLib.Zip;
 using log4net;
 
 using CKAN.IO;
+using CKAN.Extensions;
 using CKAN.Versioning;
 using CKAN.Games;
 
@@ -41,7 +41,6 @@ namespace CKAN
         /// The available modules from this repository
         /// </summary>
         [JsonProperty("available_modules", NullValueHandling = NullValueHandling.Ignore)]
-        [JsonConverter(typeof(JsonParallelDictionaryConverter<AvailableModule>))]
         public readonly Dictionary<string, AvailableModule>? AvailableModules;
 
         /// <summary>
@@ -70,10 +69,10 @@ namespace CKAN
         [JsonIgnore]
         public readonly bool UnsupportedSpec;
 
-        private RepositoryData(Dictionary<string, AvailableModule> modules,
-                               SortedDictionary<string, int>       counts,
-                               GameVersion[]                       versions,
-                               Repository[]                        repos)
+        private RepositoryData(Dictionary<string, AvailableModule>? modules,
+                               SortedDictionary<string, int>?       counts,
+                               GameVersion[]?                       versions,
+                               Repository[]?                        repos)
         {
             AvailableModules  = modules;
             DownloadCounts    = counts;
@@ -103,11 +102,6 @@ namespace CKAN
                    (repos ?? Enumerable.Empty<Repository>()).ToArray())
         {
             UnsupportedSpec   = unsupportedSpec;
-        }
-
-        [JsonConstructor]
-        private RepositoryData()
-        {
         }
 
         /// <summary>
@@ -143,33 +137,22 @@ namespace CKAN
         {
             try
             {
-                long fileSize = new FileInfo(path).Length;
                 log.DebugFormat("Trying to load repository data from {0}", path);
-                // Ain't OOP grand?!
-                using (var stream = File.OpenRead(path))
-                using (var progressStream = new ReadProgressStream(
-                    stream,
-                    progress == null
-                        ? null
-                        // Treat JSON parsing as the first 50%
-                        : new ProgressImmediate<long>(p => progress.Report((int)(50 * p / fileSize)))))
-                using (var reader = new StreamReader(progressStream, Encoding.UTF8))
-                using (var jStream = new JsonTextReader(reader))
+                var json = new RawJson(File.ReadAllText(path, Encoding.UTF8));
+                if (json.IsNull)
                 {
-                    var settings = new JsonSerializerSettings()
-                    {
-                        DateTimeZoneHandling = DateTimeZoneHandling.Utc,
-                        Context = new StreamingContext(
-                            StreamingContextStates.Other,
-                            progress == null
-                                ? null
-                                : new ProgressImmediate<int>(p =>
-                                    // Treat CkanModule creation as the last 50%
-                                    progress.Report(50 + (p / 2)))),
-                    };
-                    return JsonSerializer.Create(settings)
-                                         .Deserialize<RepositoryData>(jStream);
+                    return null;
                 }
+                var props = json.Properties()
+                                .ToDictionary(prop => prop.Key,
+                                              prop => prop.Value);
+                return new RepositoryData(
+                    props.TryGetValue("available_modules", out RawJson modules) && !modules.IsNull
+                        ? ParseModules(modules, progress)
+                        : null,
+                    ParseProperty<SortedDictionary<string, int>>(props, "download_counts"),
+                    ParseProperty<GameVersion[]>(props, "known_game_versions"),
+                    ParseProperty<Repository[]>(props, "repositories"));
             }
             catch (FileNotFoundException exc)
             {
@@ -178,6 +161,33 @@ namespace CKAN
                 return null;
             }
         }
+
+        private static Dictionary<string, AvailableModule> ParseModules(RawJson         json,
+                                                                        IProgress<int>? progress)
+        {
+            // Finding the modules is quick, parsing them is slow, so do that in parallel
+            var modules = json.Properties().ToArray();
+            return Partitioner.Create(modules, true)
+                              .AsParallel()
+                              // Leave some thread pool threads for the network calls that can run at the same time,
+                              // otherwise they have to wait for us. This is not slower than using all of them.
+                              .WithDegreeOfParallelism(Math.Max(2, Environment.ProcessorCount * 3 / 4))
+                              .WithMergeOptions(ParallelMergeOptions.NotBuffered)
+                              .Select(prop => new KeyValuePair<string, AvailableModule?>(
+                                                  prop.Key,
+                                                  AvailableModule.FromJson(prop.Value)))
+                              .WithProgress(modules.Length, progress)
+                              .AsEnumerable()
+                              .Where(kvp => kvp.Value != null)
+                              .ToDictionary(kvp => kvp.Key,
+                                            kvp => kvp.Value!);
+        }
+
+        private static T? ParseProperty<T>(Dictionary<string, RawJson> properties,
+                                           string                      name)
+            where T : class
+            => properties.TryGetValue(name, out RawJson json) ? json.Deserialize<T>()
+                                                              : null;
 
         public static RepositoryData FromStream(Stream stream, IGame game, IProgress<long> progress)
         {
@@ -279,14 +289,15 @@ namespace CKAN
                                            entry.Offset));
 
         private static ArchiveList AggregateArchiveEntries(ParallelQuery<ArchiveEntry?> entries)
-            => entries.Aggregate(new ArchiveList(new List<CkanModule>(), null, null, null, false),
+            => entries.Aggregate(// Each thread gets its own list, so we can add to it without making copies
+                                 () => new ArchiveList(new List<CkanModule>(), null, null, null, false),
                                  (subtotal, item) =>
                                     item == null
                                          ? subtotal
                                          : new ArchiveList(
                                              item.Item1 == null
                                                  ? subtotal.Item1
-                                                 : subtotal.Item1.Append(item.Item1).ToList(),
+                                                 : AddTo(subtotal.Item1, item.Item1),
                                              subtotal.Item2 ?? item.Item2,
                                              subtotal.Item3 ?? item.Item3,
                                              subtotal.Item4 ?? item.Item4,
@@ -301,6 +312,12 @@ namespace CKAN
                                                         total.Item4 ?? subtotal.Item4,
                                                         total.Item5 || subtotal.Item5),
                                  total => total);
+
+        private static List<T> AddTo<T>(List<T> list, T item)
+        {
+            list.Add(item);
+            return list;
+        }
 
         private static ArchiveEntry? getArchiveEntry(string        filename,
                                                      Func<string?> getContents,
