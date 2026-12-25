@@ -17,6 +17,10 @@ namespace Tests.Core.Types
         [TestCase("GameData/kOS", "GameData/kOS/Plugins/kOS.dll", "GameData", null, "GameData/kOS/Plugins/kOS.dll")]
         [TestCase("kOS-1.1/GameData/kOS", "kOS-1.1/GameData/kOS/Plugins/kOS.dll", "GameData", null, "GameData/kOS/Plugins/kOS.dll")]
         [TestCase("ModuleManager.2.5.1.dll", "ModuleManager.2.5.1.dll", "GameData", null, "GameData/ModuleManager.2.5.1.dll")]
+        // Leading path contains characters that are special in regular expressions
+        [TestCase("kOS (v1.1) [x]+$/GameData/kOS", "kOS (v1.1) [x]+$/GameData/kOS/Plugins/kOS.dll", "GameData", null, "GameData/kOS/Plugins/kOS.dll")]
+        // Leading path occurs again later in the path, only the first one should be removed
+        [TestCase("Mod/kOS", "Mod/kOS/Mod/kOS/kOS.dll", "GameData", null, "GameData/kOS/Mod/kOS/kOS.dll")]
 
 
         [TestCase("Ships", "Ships/SPH/FAR Firehound.craft", "SomeDir/Ships", null, "SomeDir/Ships/SPH/FAR Firehound.craft")]
