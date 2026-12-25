@@ -561,41 +561,16 @@ namespace CKAN
         /// Scans the game folder for DLL data and updates the registry.
         /// This operates as a transaction.
         /// </summary>
+        /// <param name="dlls">The return value of FindDlls if already called, null to call it now</param>
         /// <returns>
         /// True if found anything different, false if same as before
         /// </returns>
-        public bool ScanUnmanagedFiles()
+        public bool ScanUnmanagedFiles(IDictionary<string, string>? dlls = null)
         {
             log.Info(Properties.Resources.GameInstanceScanning);
+            dlls ??= FindDlls();
             using (var tx = CkanTransaction.CreateTransactionScope())
             {
-                var modFolders = Enumerable.Repeat(gameInstance.Game.PrimaryModDirectoryRelative, 1)
-                                           .Concat(gameInstance.Game.AlternateModDirectoriesRelative)
-                                           .Select(mf => $"{mf}/")
-                                           .ToArray();
-                var stockFolders = gameInstance.Game.StockFolders
-                                                    // Folders outside GameData won't be scanned
-                                                    .Where(sf => modFolders.Any(mf => sf.StartsWith(mf)))
-                                                    // Precalculate the full prefix once for all files
-                                                    .Select(f => $"{f}/")
-                                                    .ToArray();
-                var dlls = modFolders.Select(gameInstance.ToAbsoluteGameDir)
-                                     .Where(Directory.Exists)
-                                     // EnumerateFiles is *case-sensitive* in its pattern, which causes
-                                     // DLL files to be missed under Linux; we have to pick .dll, .DLL, or scanning
-                                     // GameData *twice*.
-                                     //
-                                     // The least evil is to walk it once, and filter it ourselves.
-                                     .SelectMany(absDir => Directory.EnumerateFiles(absDir, "*",
-                                                                                    SearchOption.AllDirectories))
-                                     .Where(file => file.EndsWith(".dll",
-                                                                  StringComparison.CurrentCultureIgnoreCase))
-                                     .Select(gameInstance.ToRelativeGameDir)
-                                     .Where(relPath => !stockFolders.Any(f => relPath.StartsWith(f)))
-                                     .GroupBy(gameInstance.DllPathToIdentifier)
-                                     .OfType<IGrouping<string, string>>()
-                                     .ToDictionary(grp => grp.Key,
-                                                   grp => grp.First());
                 log.DebugFormat("Registering DLLs: {0}", string.Join(", ", dlls.Values.Select(Platform.FormatPath)));
                 var dllChanged = registry.SetDlls(dlls);
 
@@ -605,6 +580,66 @@ namespace CKAN
                 tx.Complete();
 
                 return dllChanged || dlcChanged;
+            }
+        }
+
+        /// <summary>
+        /// Look for DLLs in the mod folders, except the ones that are part of the game.
+        /// This can take several seconds if the folders aren't in the OS's disk cache.
+        /// It doesn't use the registry, so it's safe to run in the background.
+        /// </summary>
+        /// <returns>
+        /// Mapping from identifier to relative path
+        /// </returns>
+        public IDictionary<string, string> FindDlls()
+        {
+            var stockFolders = gameInstance.Game.StockFolders.ToHashSet();
+            return Enumerable.Repeat(gameInstance.Game.PrimaryModDirectoryRelative, 1)
+                             .Concat(gameInstance.Game.AlternateModDirectoriesRelative)
+                             .Select(gameInstance.ToAbsoluteGameDir)
+                             .Where(Directory.Exists)
+                             // File name patterns are *case-sensitive* on Linux, which would cause
+                             // DLL files to be missed; we have to pick .dll, .DLL, or scanning
+                             // GameData *twice*.
+                             //
+                             // The least evil is to walk it once, and filter it ourselves.
+                             .SelectMany(absDir => FilesOutsideFolders(absDir, stockFolders))
+                             .Where(file => file.EndsWith(".dll",
+                                                          StringComparison.CurrentCultureIgnoreCase))
+                             .Select(gameInstance.ToRelativeGameDir)
+                             .GroupBy(gameInstance.DllPathToIdentifier)
+                             .OfType<IGrouping<string, string>>()
+                             .ToDictionary(grp => grp.Key,
+                                           grp => grp.First());
+        }
+
+        /// <summary>
+        /// Enumerate files recursively without opening the given folders,
+        /// because every folder costs time on a hard drive
+        /// </summary>
+        /// <param name="absDir">Absolute path of the folder to start from</param>
+        /// <param name="skipFolders">Relative paths of folders to skip</param>
+        /// <returns>
+        /// Absolute paths of the files
+        /// </returns>
+        private IEnumerable<string> FilesOutsideFolders(string          absDir,
+                                                        HashSet<string> skipFolders)
+        {
+            var pending = new Queue<DirectoryInfo>();
+            pending.Enqueue(new DirectoryInfo(absDir));
+            while (pending.Count > 0)
+            {
+                foreach (var info in pending.Dequeue().EnumerateFileSystemInfos())
+                {
+                    if (info is not DirectoryInfo dir)
+                    {
+                        yield return info.FullName;
+                    }
+                    else if (!skipFolders.Contains(gameInstance.ToRelativeGameDir(dir.FullName)))
+                    {
+                        pending.Enqueue(dir);
+                    }
+                }
             }
         }
 

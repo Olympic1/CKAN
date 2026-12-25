@@ -373,5 +373,42 @@ namespace Tests.Core.Registry
                     registry.InstalledDlls.Select(registry.DllPath));
             }
         }
+
+        [Test,
+            // Stock folders at any depth
+            TestCase("GameData/Squad/Plugins/InSquad.dll",        false),
+            TestCase("GameData/Squad/SomeMod/Plugins/Deeper.dll", false),
+            TestCase("GameData/SquadExpansion/Foo/InDLC.dll",     false),
+            // Similar names and nested folders with the same name aren't stock
+            TestCase("GameData/SquadMod/InSquadMod.dll",          true),
+            TestCase("GameData/MyMod/Squad/Nested.dll",           true),
+            // Everything else at any depth
+            TestCase("GameData/Loose.dll",                        true),
+            TestCase("GameData/MyMod/Plugins/x64/Deep.DLL",       true),
+            TestCase("GameData/MyMod/Plugins/NotADll.txt",        false),
+        ]
+        public void ScanUnmanagedFiles_WithFolders_SkipsStockOnly(string relPath, bool found)
+        {
+            // Arrange
+            using (var repoData = new TemporaryRepositoryData(new NullUser()))
+            using (var dispInst = new DisposableKSP())
+            using (var regMgr   = RegistryManager.Instance(dispInst.KSP, repoData.Manager))
+            {
+                var file = new FileInfo(dispInst.KSP.ToAbsoluteGameDir(relPath));
+                file.Directory!.Create();
+                File.WriteAllText(file.FullName, "Not really a DLL, are we?");
+
+                // Act
+                var dlls    = regMgr.FindDlls();
+                var changed = regMgr.ScanUnmanagedFiles(dlls);
+
+                // Assert
+                var expected = found ? new string[] { relPath } : Array.Empty<string>();
+                CollectionAssert.AreEqual(expected, dlls.Values);
+                CollectionAssert.AreEqual(expected,
+                                          regMgr.registry.InstalledDlls.Select(regMgr.registry.DllPath));
+                Assert.AreEqual(found, changed);
+            }
+        }
     }
 }
